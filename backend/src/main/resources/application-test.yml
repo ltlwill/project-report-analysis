@@ -1,0 +1,13 @@
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:mysql://IP:3306/ai_db?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf8&allowPublicKeyRetrieval=true}
+    username: ${DB_USER:user}
+    password: ${DB_PASSWORD:pwd}
+    hikari:
+      pool-name: wh-analysis-test-pool
+      maximum-pool-size: 6
+      minimum-idle: 1
+
+logging:
+  level:
+    com.xh.whanalysis: info

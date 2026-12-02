@@ -1,0 +1,16 @@
+[Unit]
+Description=Work Hours Analysis Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/wh-analysis
+# EnvironmentFile=/etc/wh-analysis/env
+ExecStart=/usr/bin/java -Xms256m -Xmx1024m -Duser.timezone=Asia/Shanghai -jar /opt/wh-analysis/wh-analysis.jar
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

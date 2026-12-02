@@ -1,0 +1,59 @@
+server:
+  port: ${SERVER_PORT:18080}
+  servlet:
+    context-path: /api
+  shutdown: graceful
+  compression:
+    enabled: true
+    mime-types: text/plain,text/css,text/javascript,text/xml,text/x-component,application/javascript,application/x-javascript,application/xml,application/json,application/xhtml+xml,application/rss+xml,application/atom+xml,image/svg+xml
+    min-response-size: 1024
+
+spring:
+  application:
+    name: wh-analysis
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:dev}
+  datasource:
+    hikari:
+      read-only: true
+      connection-timeout: 5000
+      # 未配置数据库时也允许应用启动，便于先跑通框架
+      initialization-fail-timeout: -1
+  jackson:
+    time-zone: Asia/Shanghai
+  lifecycle:
+    timeout-per-shutdown-phase: 20s
+
+mybatis-plus:
+  configuration:
+    map-underscore-to-camel-case: true
+  global-config:
+    banner: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: never
+
+logging:
+  level:
+    root: info
+
+sa-token:
+  token-name: Authorization
+  token-prefix: Bearer
+  # 12 小时有效，30 分钟无操作自动过期
+  # timeout: 43200
+  # active-timeout: 1800
+  # 15 小时有效，不因无操作而失效
+  timeout: 54000
+  active-timeout: -1
+  is-concurrent: true
+  is-share: true
+  token-style: uuid
+  is-log: false
+  is-print: false
