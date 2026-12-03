@@ -22,4 +22,5 @@ export const authApi = {
     request<LoginResult>({ url: '/auth/login', method: 'post', data: payload }),
   logout: () => request<void>({ url: '/auth/logout', method: 'post' }),
   me: () => request<LoginUser>({ url: '/auth/me' }),
+  notifyPermission: () => request<boolean>({ url: '/auth/notify-permission' }),
 }

@@ -30,3 +30,7 @@ spring:
 logging:
   level:
     com.xh.whanalysis: error
+
+notify:
+  endpoint: ${NOTIFY_ENDPOINT:}
+  authorization: ${NOTIFY_AUTHORIZATION:}

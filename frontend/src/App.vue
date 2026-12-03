@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   NConfigProvider,
+  NDialogProvider,
   NMessageProvider,
   dateZhCN,
   zhCN,
@@ -26,7 +27,9 @@ const themeOverrides: GlobalThemeOverrides = {
 <template>
   <n-config-provider :locale="zhCN" :date-locale="dateZhCN" :theme-overrides="themeOverrides">
     <n-message-provider>
-      <router-view />
+      <n-dialog-provider>
+        <router-view />
+      </n-dialog-provider>
     </n-message-provider>
   </n-config-provider>
 </template>

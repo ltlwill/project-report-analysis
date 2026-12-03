@@ -39,6 +39,11 @@ management:
     health:
       show-details: never
 
+# 第三方企业微信批量通知接口，各环境在 application-{profile}.yml 中覆盖或由环境变量提供
+notify:
+  endpoint: ${NOTIFY_ENDPOINT:}
+  authorization: ${NOTIFY_AUTHORIZATION:}
+
 logging:
   level:
     root: info

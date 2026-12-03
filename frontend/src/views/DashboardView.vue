@@ -14,6 +14,7 @@ import {
   NRadioGroup,
   NSelect,
   NSpin,
+  useDialog,
   useMessage,
   type DataTableColumns,
 } from 'naive-ui'
@@ -28,6 +29,7 @@ import EChart from '../components/EChart.vue'
 import KpiCard from '../components/KpiCard.vue'
 import { analysisApi } from '../api/analysis'
 import { authApi } from '../api/auth'
+import { notifyApi } from '../api/notify'
 import { systemApi } from '../api/system'
 import { clearAuth, getStoredUser } from '../api/token'
 import { useFilterStore } from '../stores/filters'
@@ -74,6 +76,7 @@ interface MisfillDay {
 }
 
 const message = useMessage()
+const dialog = useDialog()
 const filters = useFilterStore()
 const router = useRouter()
 const currentUser = getStoredUser()
@@ -120,6 +123,94 @@ const monthOptions = computed(() => [
 const overview = ref<OverviewResponse | null>(null)
 const loading = ref(false)
 const backendState = ref<BackendState>('checking')
+const notifyAllowed = ref(false)
+const notifyLoading = ref<'missing' | 'misfill' | null>(null)
+
+async function loadNotifyPermission() {
+  try {
+    notifyAllowed.value = await authApi.notifyPermission()
+  } catch {
+    notifyAllowed.value = false
+  }
+}
+
+function buildNotifyMessage(name: string, label: string, typeLabel: string, dates: string[]) {
+  return (
+    '工时填报异常通知：\n' +
+    `${name}，您${label}工时填报存在异常情况，请及时检查处理!` +
+    '<a href="https://499323j1m5.vicp.fun/project-mgr/#/timesheet">去处理</a>\n' +
+    `${typeLabel}${dates.length}天：${dates.join(',')}`
+  )
+}
+
+function notifyDates(empNo: string, type: 'missing' | 'misfill') {
+  const data = overview.value
+  if (!data) return []
+  const dates = new Set<string>()
+  if (type === 'missing') {
+    for (const day of data.personDays) {
+      if (day.empNo === empNo && day.reported === 0) dates.add(day.date)
+    }
+  } else {
+    for (const day of data.extraDays) {
+      if (day.empNo === empNo) dates.add(day.date)
+    }
+    for (const day of data.personDays) {
+      if (
+        day.empNo === empNo &&
+        day.reported === 1 &&
+        Math.abs(day.reportHours - day.hours) > 0.001
+      ) {
+        dates.add(day.date)
+      }
+    }
+  }
+  return [...dates].sort()
+}
+
+function onNotify(type: 'missing' | 'misfill') {
+  const data = overview.value
+  const range = filters.range
+  const start = range ? dayjs(range[0]).format('YYYY-MM-DD') : data?.meta.dateStart
+  const end = range ? dayjs(range[1]).format('YYYY-MM-DD') : data?.meta.dateEnd
+  if (!start || !end) {
+    message.warning('日期范围尚未就绪，请稍后重试')
+    return
+  }
+  const month = filters.month !== 'all' ? filters.month : null
+  const label = month ? `${month}月` : `${start} 至 ${end}`
+  const typeLabel = type === 'missing' ? '缺填' : '错填'
+  const rows: Array<{ empNo: string; name: string }> =
+    type === 'missing'
+      ? visiblePersons.value.filter((row) => row.missing > 0 && row.status === '在职')
+      : misfillRows.value.filter((row) => row.status === '在职')
+  const messages = rows.flatMap((row) => {
+    const dates = notifyDates(row.empNo, type)
+    if (!dates.length) return []
+    return [{ empNo: row.empNo, msg: buildNotifyMessage(row.name || row.empNo, label, typeLabel, dates) }]
+  })
+  if (!messages.length) {
+    message.warning('当前筛选下没有需要发送通知的在职人员')
+    return
+  }
+  dialog.warning({
+    title: `发送${typeLabel}通知`,
+    content: `将向 ${messages.length} 名在职人员发送企业微信通知，确认发送？`,
+    positiveText: '发送',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      notifyLoading.value = type
+      try {
+        const count = await notifyApi.send(messages)
+        message.success(`已发送 ${count} 条通知`)
+      } catch (error) {
+        message.error(error instanceof Error ? error.message : '通知发送失败，请稍后重试')
+      } finally {
+        notifyLoading.value = null
+      }
+    },
+  })
+}
 
 const busy = computed(() => loading.value || backendState.value === 'checking')
 
@@ -172,6 +263,7 @@ async function checkBackend() {
 
 async function load(refresh = false) {
   loading.value = true
+  void loadNotifyPermission()
   try {
     const range = filters.range
     const data = await analysisApi.overview({
@@ -251,6 +343,7 @@ function onReset() {
 }
 
 onMounted(async () => {
+  void loadNotifyPermission()
   await checkBackend()
   if (backendState.value === 'ok') await load()
 })
@@ -436,6 +529,12 @@ const missingRows = computed<PersonRow[]>(() => {
   if (missingFilter.value === 'missing') return rows.filter((row) => row.missing > 0)
   return rows
 })
+
+const hasMissingPersons = computed(() =>
+  visiblePersons.value.some((row) => row.missing > 0 && row.status === '在职'),
+)
+
+const hasMisfillPersons = computed(() => misfillRows.value.some((row) => row.status === '在职'))
 
 const missingSummary = computed(() => {
   const rows = missingRows.value
@@ -1538,6 +1637,24 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
             </template>
             导出 Excel
           </n-button>
+          <n-button
+            v-if="notifyAllowed"
+            size="small"
+            secondary
+            :disabled="!hasMissingPersons"
+            :loading="notifyLoading === 'missing'"
+            @click="onNotify('missing')"
+          >
+            <template #icon>
+              <n-icon aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+                </svg>
+              </n-icon>
+            </template>
+            发送通知
+          </n-button>
         </div>
       </header>
       <n-data-table
@@ -1567,23 +1684,43 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
           <h2>人员错填明细</h2>
           <p>统计已填报工时中的异常：无需填报的日期仍提交了工时，或填报工时与考勤工时不一致；点击行查看明细</p>
         </div>
-        <n-button
-          size="small"
-          secondary
-          :disabled="!misfillRows.length"
-          @click="exportMisfillExcel"
-        >
-          <template #icon>
-            <n-icon aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                <polyline points="7 10 12 15 17 10" />
-                <line x1="12" y1="15" x2="12" y2="3" />
-              </svg>
-            </n-icon>
-          </template>
-          导出 Excel
-        </n-button>
+        <div class="table-actions">
+          <n-button
+            size="small"
+            secondary
+            :disabled="!misfillRows.length"
+            @click="exportMisfillExcel"
+          >
+            <template #icon>
+              <n-icon aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              </n-icon>
+            </template>
+            导出 Excel
+          </n-button>
+          <n-button
+            v-if="notifyAllowed"
+            size="small"
+            secondary
+            :disabled="!hasMisfillPersons"
+            :loading="notifyLoading === 'misfill'"
+            @click="onNotify('misfill')"
+          >
+            <template #icon>
+              <n-icon aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+                </svg>
+              </n-icon>
+            </template>
+            发送通知
+          </n-button>
+        </div>
       </header>
       <n-data-table
         :columns="misfillColumns"

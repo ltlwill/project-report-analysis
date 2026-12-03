@@ -37,4 +37,9 @@ public class AuthController {
     public ApiResponse<UserInfo> me() {
         return ApiResponse.ok(service.currentUser());
     }
+
+    @GetMapping("/notify-permission")
+    public ApiResponse<Boolean> notifyPermission() {
+        return ApiResponse.ok(service.canNotify());
+    }
 }

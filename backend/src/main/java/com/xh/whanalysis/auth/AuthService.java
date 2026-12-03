@@ -19,6 +19,7 @@ public class AuthService {
     private static final String LOGIN_FAILED = "账号或密码不正确";
     private static final String NOT_ACTIVE = "无权限";
     private static final String WORK_STATUS_ACTIVE = "在职";
+    private static final String NOTIFY_ROLE = "工时填报数据分析管理员";
 
     private final JdbcTemplate jdbc;
 
@@ -97,6 +98,22 @@ public class AuthService {
             StpUtil.getLoginIdAsString(),
             StrUtil.nullToEmpty(session.getString("name")),
             StrUtil.nullToEmpty(session.getString("workStatus")));
+    }
+
+    /** 通知发送权限：当前登录工号在系统用户中拥有「工时填报数据分析管理员」角色 */
+    public boolean canNotify() {
+        StpUtil.checkLogin();
+        Integer count = jdbc.queryForObject(
+            "SELECT COUNT(*) FROM system_user_role t1 "
+                + "JOIN system_users t2 ON t1.user_id = t2.id "
+                + "JOIN system_role t3 ON t1.role_id = t3.id "
+                + "WHERE t2.username = ? AND t3.name = ? "
+                + "AND t1.deleted = 0 AND t2.status = 0 AND t2.deleted = 0 "
+                + "AND t3.status = 0 AND t3.deleted = 0",
+            Integer.class,
+            StpUtil.getLoginIdAsString(),
+            NOTIFY_ROLE);
+        return count != null && count > 0;
     }
 
     private record EmployeeRow(String empNo, String name, String defaultPwd, String workStatus) {
