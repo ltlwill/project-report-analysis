@@ -295,11 +295,12 @@ public class AnalysisService {
                     extra++;
                     localExtras.add(new ExtraDay(
                         empNo, day.date, String.join("/", day.types), round1(hours),
-                        round1(reportHours), sal));
+                        round1(reportHours), sal,
+                        "非研发".equals(rdType) ? "非研发" : "无需填报"));
                 }
             }
 
-            if (expected == 0) {
+            if (expected == 0 && localExtras.isEmpty()) {
                 continue;
             }
 
@@ -328,13 +329,15 @@ public class AnalysisService {
             hourlyFilled += localHourlyFilled;
             mismatchTotal += mismatchDays;
 
-            if ("已离职".equals(status)) {
-                leftPersons++;
-            }
-            if ("时薪".equals(personSal)) {
-                hourlyPersons++;
-            } else {
-                monthlyPersons++;
+            if (expected > 0) {
+                if ("已离职".equals(status)) {
+                    leftPersons++;
+                }
+                if ("时薪".equals(personSal)) {
+                    hourlyPersons++;
+                } else {
+                    monthlyPersons++;
+                }
             }
 
             persons.add(new Person(

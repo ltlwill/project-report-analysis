@@ -61,6 +61,7 @@ interface MisfillRow {
   hire: string | null
   leave: string | null
   extraDays: number
+  nonRdDays: number
   diffDays: number
   diffHours: number
   lastDate: string | null
@@ -68,7 +69,7 @@ interface MisfillRow {
 
 interface MisfillDay {
   date: string
-  kind: '无需填报' | '工时不符'
+  kind: '无需填报' | '非研发' | '工时不符'
   workType: string
   attendHours: number
   reportHours: number
@@ -483,6 +484,7 @@ const misfillRows = computed<MisfillRow[]>(() => {
         hire: meta?.hire ?? null,
         leave: meta?.leave ?? null,
         extraDays: 0,
+        nonRdDays: 0,
         diffDays: 0,
         diffHours: 0,
         lastDate: null,
@@ -495,6 +497,7 @@ const misfillRows = computed<MisfillRow[]>(() => {
     if (!visibleEmpSet.value.has(day.empNo)) continue
     const row = ensure(day.empNo, day.salType)
     row.extraDays += 1
+    if (day.kind === '非研发') row.nonRdDays += 1
     if (!row.lastDate || day.date > row.lastDate) row.lastDate = day.date
   }
   for (const day of data.personDays) {
@@ -516,6 +519,7 @@ const misfillSummary = computed(() => {
   return {
     persons: rows.length,
     extraDays: rows.reduce((sum, row) => sum + row.extraDays, 0),
+    nonRdDays: rows.reduce((sum, row) => sum + row.nonRdDays, 0),
     diffDays: rows.reduce((sum, row) => sum + row.diffDays, 0),
     diffHours: Math.round(rows.reduce((sum, row) => sum + row.diffHours, 0) * 100) / 100,
   }
@@ -574,12 +578,14 @@ const kpis = computed<KpiItem[]>(() => {
     ]
   }
   const persons = visiblePersons.value
+  // 只有非研发脏数据、应填报为 0 的人不参与人数类指标
+  const activePersons = persons.filter((person) => person.expected > 0)
   const days = visibleDays.value
   const expected = days.length
   const filled = days.reduce((sum, day) => sum + (day.reported === 1 ? 1 : 0), 0)
   const missing = expected - filled
-  const monthly = persons.filter((person) => person.salType === '月薪').length
-  const hourly = persons.filter((person) => person.salType === '时薪').length
+  const monthly = activePersons.filter((person) => person.salType === '月薪').length
+  const hourly = activePersons.filter((person) => person.salType === '时薪').length
   const monthlyExpected = days.filter((day) => day.salType !== '时薪').length
   const hourlyExpected = days.filter((day) => day.salType === '时薪').length
   const missingPersons = persons.filter((person) => person.missing > 0).length
@@ -588,6 +594,7 @@ const kpis = computed<KpiItem[]>(() => {
     (day) => day.reported === 1 && Math.abs(day.reportHours - day.hours) > 0.001,
   )
   const extraDays = data.extraDays.filter((day) => visibleEmpSet.value.has(day.empNo))
+  const nonRdExtra = extraDays.filter((day) => day.kind === '非研发').length
   const wrongDays = extraDays.length + diffDays.length
   const matched = filled - diffDays.length
 
@@ -602,7 +609,7 @@ const kpis = computed<KpiItem[]>(() => {
   return [
     {
       label: '统计人数',
-      value: fmt(persons.length),
+      value: fmt(activePersons.length),
       foot: `月薪 ${monthly} · 时薪 ${hourly}`,
       tone: 'default',
     },
@@ -633,7 +640,7 @@ const kpis = computed<KpiItem[]>(() => {
     {
       label: '工时错填人日',
       value: fmt(wrongDays),
-      foot: `无需填报 ${fmt(extraDays.length)} 天 · 工时不符 ${fmt(diffDays.length)} 天`,
+      foot: `无需填报 ${fmt(extraDays.length - nonRdExtra)} 天 · 非研发 ${fmt(nonRdExtra)} 天 · 工时不符 ${fmt(diffDays.length)} 天`,
       tone: 'violet',
       footWrap: true,
     },
@@ -1182,9 +1189,9 @@ const misfillColumns: DataTableColumns<MisfillRow> = [
   { title: '薪资', key: 'salType', width: 80, render: (row) => salTag(row.salType) },
   { title: '状态', key: 'status', width: 90, render: (row) => statusTag(row.status) },
   {
-    title: '无需填报天数',
+    title: '无需填报/非研发天数',
     key: 'extraDays',
-    width: 130,
+    width: 150,
     align: 'right',
     sorter: (a, b) => a.extraDays - b.extraDays,
     render: (row) =>
@@ -1232,7 +1239,7 @@ const misfillDays = computed<MisfillDay[]>(() => {
     if (day.empNo !== row.empNo) continue
     list.push({
       date: day.date,
-      kind: '无需填报',
+      kind: day.kind ?? '无需填报',
       workType: day.workType,
       attendHours: day.hours,
       reportHours: day.reportHours,
@@ -1262,7 +1269,11 @@ const misfillDayColumns: DataTableColumns<MisfillDay> = [
     title: '错填类型',
     key: 'kind',
     width: 100,
-    render: (row) => tagCell(row.kind, row.kind === '无需填报' ? 'bad' : 'warn'),
+    render: (row) =>
+      tagCell(
+        row.kind,
+        row.kind === '无需填报' ? 'bad' : row.kind === '非研发' ? 'violet' : 'warn',
+      ),
   },
   { title: '工作类型', key: 'workType', width: 110 },
   {
@@ -1290,9 +1301,9 @@ const misfillDayColumns: DataTableColumns<MisfillDay> = [
     width: 80,
     align: 'right',
     render: (row) =>
-      row.kind === '无需填报'
-        ? h('span', { class: 'wh-num-dim' }, '-')
-        : h('span', { class: 'wh-num-violet' }, row.diff > 0 ? `+${row.diff}` : row.diff),
+      row.kind === '工时不符'
+        ? h('span', { class: 'wh-num-violet' }, row.diff > 0 ? `+${row.diff}` : row.diff)
+        : h('span', { class: 'wh-num-dim' }, '-'),
   },
 ]
 
@@ -1357,14 +1368,14 @@ function misfillSheet(): ExportSheet {
     name: '人员错填明细',
     header: [
       '工号', '姓名', '类型', '薪资', '状态', '生效入职', '离职日期',
-      '无需填报天数', '工时不符天数', '工时差额(小时)', '最近错填日',
+      '无需填报/非研发天数', '工时不符天数', '工时差额(小时)', '最近错填日',
     ],
     rows: misfillRows.value.map((row) => [
       row.empNo, row.name, row.empType, row.salType, row.status,
       row.hire ?? '', row.leave ?? '', row.extraDays, row.diffDays, row.diffHours,
       row.lastDate ?? '',
     ]),
-    cols: [10, 10, 8, 8, 8, 12, 12, 12, 12, 14, 12],
+    cols: [10, 10, 8, 8, 8, 12, 12, 17, 12, 14, 12],
   }
 }
 
@@ -1682,7 +1693,7 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
       <header class="table-head">
         <div>
           <h2>人员错填明细</h2>
-          <p>统计已填报工时中的异常：无需填报的日期仍提交了工时，或填报工时与考勤工时不一致；点击行查看明细</p>
+          <p>统计已填报工时中的异常：无需填报（含转非研发后的日期）仍提交了工时，或填报工时与考勤工时不一致；点击行查看明细</p>
         </div>
         <div class="table-actions">
           <n-button
@@ -1740,8 +1751,10 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
         </template>
       </n-data-table>
       <p class="misfill-summary">
-        共 {{ misfillSummary.persons }} 人 · 无需填报 {{ misfillSummary.extraDays }} 天 · 工时不符
-        {{ misfillSummary.diffDays }} 天 · 工时差额合计 {{ misfillSummary.diffHours }} 小时
+        共 {{ misfillSummary.persons }} 人 · 无需填报
+        {{ misfillSummary.extraDays - misfillSummary.nonRdDays }} 天 · 非研发
+        {{ misfillSummary.nonRdDays }} 天 · 工时不符 {{ misfillSummary.diffDays }} 天 · 工时差额合计
+        {{ misfillSummary.diffHours }} 小时
       </p>
     </section>
 
@@ -1866,13 +1879,18 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
           </span>
         </div>
         <div class="drill-stats">
-          <div><span>无需填报</span><b class="bad">{{ misfillActive.extraDays }} 天</b></div>
+          <div>
+            <span>无需填报</span><b class="bad">{{ misfillActive.extraDays - misfillActive.nonRdDays }} 天</b>
+          </div>
+          <div v-if="misfillActive.nonRdDays">
+            <span>非研发</span><b class="violet">{{ misfillActive.nonRdDays }} 天</b>
+          </div>
           <div><span>工时不符</span><b class="warn">{{ misfillActive.diffDays }} 天</b></div>
           <div><span>工时差额</span><b class="violet">{{ misfillActive.diffHours }} 小时</b></div>
           <div><span>最近错填日</span><b>{{ misfillActive.lastDate || '-' }}</b></div>
         </div>
         <p class="drill-note">
-          考勤工时 ≤ 0 或属于节日的日期无需填报，提交工时即记为「无需填报」；填报总工时与考勤工时不一致记为「工时不符」（差额 = 填报 − 考勤）。
+          考勤工时 ≤ 0 或属于节日的日期无需填报，提交工时即记为「无需填报」；转非研发后的日期提交工时记为「非研发」；填报总工时与考勤工时不一致记为「工时不符」（差额 = 填报 − 考勤）。
         </p>
       </div>
       <n-data-table
@@ -1963,6 +1981,10 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
 .wh-tag.warn {
   background: #fff4e2;
   color: #9a6200;
+}
+.wh-tag.violet {
+  background: #f0ebff;
+  color: #6a46c8;
 }
 .wh-num-ok {
   color: #0f9d76;

@@ -84,7 +84,8 @@ public record OverviewResponse(
         String workType,
         double hours,
         double reportHours,
-        String salType
+        String salType,
+        String kind
     ) {
     }
 

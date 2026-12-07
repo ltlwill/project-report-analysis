@@ -75,6 +75,7 @@ export interface ExtraDay {
   hours: number
   reportHours: number
   salType: string
+  kind: '无需填报' | '非研发'
 }
 
 export interface NeverReporter {
