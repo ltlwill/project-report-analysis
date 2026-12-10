@@ -7,6 +7,9 @@ import com.xh.whanalysis.analysis.dto.OverviewResponse.Meta;
 import com.xh.whanalysis.analysis.dto.OverviewResponse.NeverReporter;
 import com.xh.whanalysis.analysis.dto.OverviewResponse.Person;
 import com.xh.whanalysis.analysis.dto.OverviewResponse.PersonDay;
+import com.xh.whanalysis.analysis.dto.OverviewResponse.ProjectAnomaly;
+import com.xh.whanalysis.analysis.dto.OverviewResponse.ProjectAnomalyPerson;
+import com.xh.whanalysis.analysis.dto.OverviewResponse.ProjectSummary;
 import com.xh.whanalysis.analysis.dto.OverviewResponse.Stats;
 import java.time.Duration;
 import java.time.Instant;
@@ -156,7 +159,10 @@ public class AnalysisService {
         Map<String, Double> validHours = new HashMap<>();
         Map<String, Integer> reportCounts = new HashMap<>();
         Set<String> empsWithReports = new HashSet<>();
-        for (AnalysisRepository.ReportRow row : repo.reports(start, end)) {
+        Map<String, AnalysisRepository.ReportRow> validReports = new LinkedHashMap<>();
+        Map<String, String> latestReportDateByEmp = new HashMap<>();
+        List<AnalysisRepository.ReportRow> reports = repo.reports(start, end);
+        for (AnalysisRepository.ReportRow row : reports) {
             String date = normalizeDate(row.reportDate());
             if (date == null) {
                 continue;
@@ -166,7 +172,27 @@ public class AnalysisService {
                 String key = row.empId() + "|" + date;
                 validHours.merge(key, decimal(row.totalWorkHours()), Double::sum);
                 reportCounts.merge(key, 1, Integer::sum);
+                validReports.put(row.reportId(), row);
+                latestReportDateByEmp.merge(row.empId(), date, (a, b) -> a.compareTo(b) >= 0 ? a : b);
             }
+        }
+
+        List<ProjectAnomaly> projectAnomalies = projectAnomalies(validReports);
+        List<ProjectSummary> projectSummaries = repo.projectSummaries().stream()
+            .map(row -> new ProjectSummary(
+                row.projectCode(), row.projectName(), row.specModel(), row.productType(),
+                row.startDate(), row.endDate(),
+                row.totalWorkHours() == null ? 0.0 : round1(row.totalWorkHours().doubleValue()),
+                row.times()))
+            .sorted(Comparator.comparing(ProjectSummary::startDate,
+                    Comparator.nullsLast(Comparator.<String>reverseOrder()))
+                .thenComparing(ProjectSummary::projectCode,
+                    Comparator.nullsLast(Comparator.<String>naturalOrder())))
+            .toList();
+        Map<String, int[]> projectCountsByEmp = new HashMap<>();
+        for (ProjectAnomaly anomaly : projectAnomalies) {
+            int[] counts = projectCountsByEmp.computeIfAbsent(anomaly.empNo(), k -> new int[2]);
+            counts["项目不存在".equals(anomaly.kind()) ? 0 : 1]++;
         }
 
         Map<String, List<DayAgg>> daysByEmp = new HashMap<>();
@@ -191,6 +217,7 @@ public class AnalysisService {
         List<PersonDay> personDays = new ArrayList<>();
         List<ExtraDay> extraDays = new ArrayList<>();
         List<NeverReporter> neverReporter = new ArrayList<>();
+        List<ProjectAnomalyPerson> projectAnomalyPersons = new ArrayList<>();
 
         for (AnalysisRepository.RosterRow member : roster) {
             String empNo = member.empNo();
@@ -202,22 +229,30 @@ public class AnalysisService {
             boolean hasReports = empsWithReports.contains(empNo);
 
             String lastDay = days.isEmpty() ? null : days.get(days.size() - 1).date;
-            BaseRec effective = lastDay != null ? recordAt(recs, lastDay) : null;
-            if (effective == null && !recs.isEmpty()) {
-                effective = recs.get(recs.size() - 1);
+            PersonMetadata metadata = personMetadata(empNo, lastDay, recs, salaryByEmp, infoSalaryByEmp);
+            BaseRec effective = metadata.effective;
+            String status = metadata.status;
+            String infoSalary = metadata.infoSalary;
+            String personSal = metadata.salary;
+
+            // 项目异常独立于考勤/研发及工时人员筛选；原工时元数据仍使用原来的 lastDay。
+            int[] projectCounts = projectCountsByEmp.get(empNo);
+            if (projectCounts != null) {
+                PersonMetadata projectMetadata = lastDay != null ? metadata
+                    : personMetadata(empNo, latestReportDateByEmp.get(empNo), recs, salaryByEmp, infoSalaryByEmp);
+                BaseRec projectEffective = projectMetadata.effective;
+                String projectName = firstNonBlank(
+                    projectEffective != null ? projectEffective.name : null,
+                    member.name(), days.isEmpty() ? null : days.get(0).empName);
+                String projectEmpType = projectEffective != null ? projectEffective.empType
+                    : (recs.isEmpty() ? "" : recs.get(0).empType);
+                String projectHire = projectEffective != null
+                    ? (projectEffective.transfer != null ? projectEffective.transfer : projectEffective.entry) : null;
+                projectAnomalyPersons.add(new ProjectAnomalyPerson(
+                    empNo, projectName, nullToEmpty(projectEmpType), projectMetadata.salary, projectMetadata.status,
+                    projectHire, projectEffective != null ? projectEffective.leave : null,
+                    projectCounts[0], projectCounts[1]));
             }
-            Boolean activeFlag = currentActiveStatus(recs);
-            String status = recs.isEmpty()
-                ? "未匹配"
-                : (activeFlag != null
-                    ? (activeFlag ? "在职" : "已离职")
-                    : (effective == null || effective.leave != null ? "已离职" : "在职"));
-            String infoSalary = "已离职".equals(status) ? infoSalaryByEmp.get(empNo) : null;
-            String personSal = lastDay != null
-                ? salaryAt(empNo, lastDay, recs, salaryByEmp, infoSalary)
-                : (infoSalary != null
-                    ? infoSalary
-                    : (effective != null ? mapSalary(effective.salaryType) : "月薪"));
 
             int expected = 0;
             int filled = 0;
@@ -365,7 +400,83 @@ public class AnalysisService {
             Instant.now().toString(), start, end, dates.size(), repo.availableMonths(),
             persons.size(), personDays.size(), filledTotal, finalStats);
 
-        return new OverviewResponse(meta, dates, persons, personDays, extraDays, neverReporter);
+        return new OverviewResponse(meta, dates, persons, personDays, extraDays, neverReporter,
+            projectAnomalyPersons, projectAnomalies, projectSummaries);
+    }
+
+    private List<ProjectAnomaly> projectAnomalies(Map<String, AnalysisRepository.ReportRow> reports) {
+        if (reports.isEmpty()) {
+            return List.of();
+        }
+        Map<ReportProjectKey, AnalysisRepository.ReportDetailRow> details = new LinkedHashMap<>();
+        Set<String> codes = new LinkedHashSet<>();
+        for (AnalysisRepository.ReportDetailRow detail : repo.reportDetails(new ArrayList<>(reports.keySet()))) {
+            if (!reports.containsKey(detail.reportId())) {
+                continue;
+            }
+            details.putIfAbsent(new ReportProjectKey(detail.reportId(), detail.projectCode()), detail);
+            if (detail.projectCode() != null && !detail.projectCode().isBlank()) {
+                codes.add(detail.projectCode());
+            }
+        }
+        Map<String, AnalysisRepository.ProjectRow> projects = new HashMap<>();
+        if (!codes.isEmpty()) {
+            for (AnalysisRepository.ProjectRow project : repo.projects(new ArrayList<>(codes))) {
+                projects.putIfAbsent(project.projectCode(), project);
+            }
+        }
+        List<ProjectAnomaly> anomalies = new ArrayList<>();
+        for (AnalysisRepository.ReportDetailRow detail : details.values()) {
+            AnalysisRepository.ReportRow report = reports.get(detail.reportId());
+            String reportDate = normalizeDate(report.reportDate());
+            AnalysisRepository.ProjectRow project = detail.projectCode() == null || detail.projectCode().isBlank()
+                ? null : projects.get(detail.projectCode());
+            String projectStart = project != null ? normalizeDate(project.startDate()) : null;
+            String projectEnd = project != null ? normalizeDate(project.endDate()) : null;
+            String kind;
+            String reason;
+            if (project == null) {
+                kind = "项目不存在";
+                reason = "项目不存在";
+            } else {
+                kind = "项目日期不匹配";
+                if (projectStart == null) {
+                    reason = "开始日期缺失";
+                } else if (reportDate.compareTo(projectStart) < 0) {
+                    reason = "填报日期早于项目开始日期";
+                } else if (projectEnd != null && reportDate.compareTo(projectEnd) > 0) {
+                    reason = "填报日期晚于项目结束日期";
+                } else {
+                    continue;
+                }
+            }
+            anomalies.add(new ProjectAnomaly(
+                report.empId(), report.reportId(), reportDate, detail.projectCode(),
+                firstNonBlank(project != null ? project.projectName() : null, detail.projectName()),
+                projectStart, projectEnd, kind, reason));
+        }
+        return anomalies;
+    }
+
+    private static PersonMetadata personMetadata(String empNo, String day, List<BaseRec> recs,
+        Map<String, List<SalarySeg>> salaryByEmp, Map<String, String> infoSalaryByEmp) {
+        BaseRec effective = day != null ? recordAt(recs, day) : null;
+        if (effective == null && !recs.isEmpty()) {
+            effective = recs.get(recs.size() - 1);
+        }
+        Boolean activeFlag = currentActiveStatus(recs);
+        String status = recs.isEmpty()
+            ? "未匹配"
+            : (activeFlag != null
+                ? (activeFlag ? "在职" : "已离职")
+                : (effective == null || effective.leave != null ? "已离职" : "在职"));
+        String infoSalary = "已离职".equals(status) ? infoSalaryByEmp.get(empNo) : null;
+        String salary = day != null
+            ? salaryAt(empNo, day, recs, salaryByEmp, infoSalary)
+            : (infoSalary != null
+                ? infoSalary
+                : (effective != null ? mapSalary(effective.salaryType) : "月薪"));
+        return new PersonMetadata(effective, status, infoSalary, salary);
     }
 
     private static boolean isExpected(DayAgg day, double hours, List<BaseRec> recs, String rdType) {
@@ -524,10 +635,17 @@ public class AnalysisService {
         Stats stats = new Stats(0, 0, 0, 0, 0, 0, 0, 0, 0,
             new Bucket(0, 0), new Bucket(0, 0), 0, 0, 0);
         Meta meta = new Meta(Instant.now().toString(), start, end, 0, repo.availableMonths(), 0, 0, 0, stats);
-        return new OverviewResponse(meta, List.of(), List.of(), List.of(), List.of(), List.of());
+        return new OverviewResponse(meta, List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+            List.of(), List.of());
     }
 
     private record Cached(Instant expiresAt, OverviewResponse data) {
+    }
+
+    private record ReportProjectKey(String reportId, String projectCode) {
+    }
+
+    private record PersonMetadata(BaseRec effective, String status, String infoSalary, String salary) {
     }
 
     private record BaseRec(

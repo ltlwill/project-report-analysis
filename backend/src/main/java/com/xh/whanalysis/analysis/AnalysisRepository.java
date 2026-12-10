@@ -1,13 +1,17 @@
 package com.xh.whanalysis.analysis;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
 @Repository
 public class AnalysisRepository {
 
+    private static final int QUERY_BATCH_SIZE = 500;
     private final JdbcTemplate jdbc;
 
     public AnalysisRepository(JdbcTemplate jdbc) {
@@ -60,10 +64,11 @@ public class AnalysisRepository {
 
     public List<ReportRow> reports(String start, String end) {
         return jdbc.query(
-            "SELECT emp_id, emp_name, report_date, total_work_hours, approval_status "
+            "SELECT id, emp_id, emp_name, report_date, total_work_hours, approval_status "
                 + "FROM erp_project_work_report "
                 + "WHERE deleted = 0 AND `status` = 0 AND report_date BETWEEN ? AND ?",
             (rs, i) -> new ReportRow(
+                rs.getString("id"),
                 rs.getString("emp_id"),
                 rs.getString("emp_name"),
                 rs.getString("report_date"),
@@ -136,7 +141,79 @@ public class AnalysisRepository {
     ) {
     }
 
+    public List<ReportDetailRow> reportDetails(List<String> reportIds) {
+        return queryInBatches(reportIds,
+            "SELECT report_id, project_code, project_name FROM erp_project_work_report_detail "
+                + "WHERE report_id IN (",
+            ") AND deleted = 0 AND status = 0",
+            (rs, i) -> new ReportDetailRow(
+                rs.getString("report_id"), rs.getString("project_code"), rs.getString("project_name")));
+    }
+
+    public List<ProjectRow> projects(List<String> projectCodes) {
+        return queryInBatches(projectCodes,
+            "SELECT code AS project_code, name AS project_name, "
+                + "DATE_FORMAT(start_date,'%Y-%m-%d') AS start_date, "
+                + "DATE_FORMAT(end_date,'%Y-%m-%d') AS end_date "
+                + "FROM erp_jd_plm_project WHERE folder_name IN ('02项目类') AND code IN (",
+            ")",
+            (rs, i) -> new ProjectRow(
+                rs.getString("project_code"), rs.getString("project_name"),
+                rs.getString("start_date"), rs.getString("end_date")));
+    }
+
+    public List<ProjectSummaryRow> projectSummaries() {
+        return jdbc.query(
+            "SELECT t1.code AS project_code, t1.name AS project_name, "
+                + "t1.spec_model, t1.product_type, "
+                + "DATE_FORMAT(t1.start_date,'%Y-%m-%d') AS start_date, "
+                + "DATE_FORMAT(t1.end_date,'%Y-%m-%d') AS end_date, t2.total_work_hours, t2.times "
+                + "FROM erp_jd_plm_project t1 LEFT JOIN ("
+                + "SELECT t.project_code, COUNT(t.project_code) AS times, "
+                + "SUM(t.work_hours) AS total_work_hours "
+                + "FROM erp_project_work_report_detail t "
+                + "WHERE t.status = 0 AND t.deleted = 0 GROUP BY t.project_code"
+                + ") t2 ON t1.code = t2.project_code "
+                + "WHERE t1.folder_name IN ('02项目类') "
+                + "AND t1.life_stage NOT IN ('AK', 'AN') AND t1.start_date IS NOT NULL",
+            (rs, i) -> new ProjectSummaryRow(
+                rs.getString("project_code"), rs.getString("project_name"),
+                rs.getString("spec_model"), rs.getString("product_type"),
+                rs.getString("start_date"), rs.getString("end_date"),
+                rs.getBigDecimal("total_work_hours"), rs.getInt("times")));
+    }
+
+    private <T> List<T> queryInBatches(List<String> keys, String prefix, String suffix, RowMapper<T> mapper) {
+        List<String> values = keys.stream().filter(key -> key != null && !key.isBlank()).distinct().toList();
+        List<T> rows = new ArrayList<>();
+        for (int from = 0; from < values.size(); from += QUERY_BATCH_SIZE) {
+            List<String> batch = values.subList(from, Math.min(from + QUERY_BATCH_SIZE, values.size()));
+            String placeholders = String.join(",", Collections.nCopies(batch.size(), "?"));
+            rows.addAll(jdbc.query(prefix + placeholders + suffix, mapper, batch.toArray()));
+        }
+        return rows;
+    }
+
+    public record ReportDetailRow(String reportId, String projectCode, String projectName) {
+    }
+
+    public record ProjectRow(String projectCode, String projectName, String startDate, String endDate) {
+    }
+
+    public record ProjectSummaryRow(
+        String projectCode,
+        String projectName,
+        String specModel,
+        String productType,
+        String startDate,
+        String endDate,
+        BigDecimal totalWorkHours,
+        int times
+    ) {
+    }
+
     public record ReportRow(
+        String reportId,
         String empId,
         String empName,
         String reportDate,

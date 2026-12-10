@@ -89,6 +89,41 @@ export interface NeverReporter {
   leave: string | null
 }
 
+export interface ProjectAnomalyPerson {
+  empNo: string
+  name: string
+  empType: string
+  salType: string
+  status: string
+  hire: string | null
+  leave: string | null
+  missingProjects: number
+  dateMismatchProjects: number
+}
+
+export interface ProjectAnomaly {
+  empNo: string
+  reportId: string
+  reportDate: string
+  projectCode: string | null
+  projectName: string
+  startDate: string | null
+  endDate: string | null
+  kind: '项目不存在' | '项目日期不匹配'
+  reason: '项目不存在' | '开始日期缺失' | '填报日期早于项目开始日期' | '填报日期晚于项目结束日期'
+}
+
+export interface ProjectSummary {
+  projectCode: string
+  projectName: string
+  specModel: string | null
+  productType: string | null
+  startDate: string
+  endDate: string | null
+  totalWorkHours: number
+  times: number
+}
+
 export interface OverviewResponse {
   meta: OverviewMeta
   dates: string[]
@@ -96,4 +131,7 @@ export interface OverviewResponse {
   personDays: PersonDay[]
   extraDays: ExtraDay[]
   neverReporter: NeverReporter[]
+  projectAnomalyPersons: ProjectAnomalyPerson[]
+  projectAnomalies: ProjectAnomaly[]
+  projectSummaries: ProjectSummary[]
 }

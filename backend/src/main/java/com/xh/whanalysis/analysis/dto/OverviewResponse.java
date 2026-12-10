@@ -8,8 +8,29 @@ public record OverviewResponse(
     List<Person> persons,
     List<PersonDay> personDays,
     List<ExtraDay> extraDays,
-    List<NeverReporter> neverReporter
+    List<NeverReporter> neverReporter,
+    List<ProjectAnomalyPerson> projectAnomalyPersons,
+    List<ProjectAnomaly> projectAnomalies,
+    List<ProjectSummary> projectSummaries
 ) {
+    public record ProjectSummary(
+        String projectCode, String projectName, String specModel, String productType,
+        String startDate, String endDate, double totalWorkHours, int times
+    ) {
+    }
+
+    public record ProjectAnomalyPerson(
+        String empNo, String name, String empType, String salType, String status,
+        String hire, String leave, int missingProjects, int dateMismatchProjects
+    ) {
+    }
+
+    public record ProjectAnomaly(
+        String empNo, String reportId, String reportDate, String projectCode, String projectName,
+        String startDate, String endDate, String kind, String reason
+    ) {
+    }
+
     public record Meta(
         String generatedAt,
         String dateStart,

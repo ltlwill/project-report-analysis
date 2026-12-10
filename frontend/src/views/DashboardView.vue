@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
 import {
   NAvatar,
   NButton,
@@ -14,9 +14,12 @@ import {
   NRadioGroup,
   NSelect,
   NSpin,
+  NTag,
   useDialog,
   useMessage,
   type DataTableColumns,
+  type DataTableSortState,
+  type SelectOption,
 } from 'naive-ui'
 import dayjs from 'dayjs'
 import copy from 'copy-to-clipboard'
@@ -38,6 +41,9 @@ import type {
   OverviewResponse,
   PersonDay,
   PersonRow,
+  ProjectAnomaly,
+  ProjectAnomalyPerson,
+  ProjectSummary,
 } from '../types/analysis'
 
 type BackendState = 'checking' | 'ok' | 'db-missing' | 'down'
@@ -125,7 +131,7 @@ const overview = ref<OverviewResponse | null>(null)
 const loading = ref(false)
 const backendState = ref<BackendState>('checking')
 const notifyAllowed = ref(false)
-const notifyLoading = ref<'missing' | 'misfill' | null>(null)
+const notifyLoading = ref<'missing' | 'misfill' | 'project' | null>(null)
 
 async function loadNotifyPermission() {
   try {
@@ -169,7 +175,7 @@ function notifyDates(empNo: string, type: 'missing' | 'misfill') {
   return [...dates].sort()
 }
 
-function onNotify(type: 'missing' | 'misfill') {
+function onNotify(type: 'missing' | 'misfill' | 'project') {
   const data = overview.value
   const range = filters.range
   const start = range ? dayjs(range[0]).format('YYYY-MM-DD') : data?.meta.dateStart
@@ -180,16 +186,26 @@ function onNotify(type: 'missing' | 'misfill') {
   }
   const month = filters.month !== 'all' ? filters.month : null
   const label = month ? `${month}月` : `${start} 至 ${end}`
-  const typeLabel = type === 'missing' ? '缺填' : '错填'
-  const rows: Array<{ empNo: string; name: string }> =
-    type === 'missing'
+  const typeLabel = type === 'missing' ? '缺填' : type === 'misfill' ? '错填' : '项目异常'
+  const messages = type === 'project'
+    ? projectAnomalyRows.value.filter((row) => row.status === '在职').map((row) => {
+      const dates = [...new Set(data?.projectAnomalies
+        .filter((detail) => detail.empNo === row.empNo)
+        .map((detail) => detail.reportDate))].sort()
+      return {
+        empNo: row.empNo,
+        msg: buildNotifyMessage(row.name || row.empNo, label, '项目异常涉及', dates) +
+          `\n项目不存在${row.missingProjects}次；项目日期不匹配${row.dateMismatchProjects}次`,
+      }
+    })
+    : (type === 'missing'
       ? visiblePersons.value.filter((row) => row.missing > 0 && row.status === '在职')
       : misfillRows.value.filter((row) => row.status === '在职')
-  const messages = rows.flatMap((row) => {
-    const dates = notifyDates(row.empNo, type)
-    if (!dates.length) return []
-    return [{ empNo: row.empNo, msg: buildNotifyMessage(row.name || row.empNo, label, typeLabel, dates) }]
-  })
+    ).flatMap((row) => {
+      const dates = notifyDates(row.empNo, type)
+      if (!dates.length) return []
+      return [{ empNo: row.empNo, msg: buildNotifyMessage(row.name || row.empNo, label, typeLabel, dates) }]
+    })
   if (!messages.length) {
     message.warning('当前筛选下没有需要发送通知的在职人员')
     return
@@ -358,7 +374,9 @@ const sectionAnchors = [
   { id: 'sec-pareto', label: '集中度' },
   { id: 'sec-missing', label: '缺填明细' },
   { id: 'sec-misfill', label: '错填明细' },
-  { id: 'sec-never', label: '未填报' },
+  { id: 'sec-project-anomaly', label: '项目异常' },
+  { id: 'sec-never', label: '从未填报' },
+  { id: 'sec-project-summary', label: '项目汇总' },
 ]
 
 const activeAnchor = ref(sectionAnchors[0].id)
@@ -525,6 +543,73 @@ const misfillSummary = computed(() => {
   }
 })
 
+const projectAnomalyRows = computed<ProjectAnomalyPerson[]>(() => {
+  const data = overview.value
+  if (!data) return []
+  return data.projectAnomalyPersons
+    .filter(
+      (person) =>
+        (filters.empType === 'all' || person.empType === filters.empType) &&
+        (filters.salType === 'all' || person.salType === filters.salType) &&
+        (filters.status === 'all' || person.status === filters.status) &&
+        matches(person.empNo, person.name),
+    )
+    .sort((a, b) => b.missingProjects + b.dateMismatchProjects - a.missingProjects - a.dateMismatchProjects)
+})
+
+const projectAnomalySummary = computed(() => {
+  const rows = projectAnomalyRows.value
+  const missing = rows.reduce((sum, row) => sum + row.missingProjects, 0)
+  const dateMismatch = rows.reduce((sum, row) => sum + row.dateMismatchProjects, 0)
+  return { persons: rows.length, missing, dateMismatch, total: missing + dateMismatch }
+})
+
+const projectSummaryFilter = ref<'all' | 'has' | 'none'>('all')
+const projectSummaryBizLine = ref<string | null>('all')
+
+const projectSummaryBizLineOptions = computed(() => {
+  const values = new Set<string>()
+  for (const row of overview.value?.projectSummaries ?? []) {
+    if (row.productType?.trim()) values.add(row.productType)
+  }
+  return [
+    { label: '全部业务线', value: 'all' },
+    ...[...values].sort((a, b) => a.localeCompare(b, 'zh')).map((value) => ({ label: value, value })),
+  ]
+})
+
+watch(projectSummaryBizLine, (value) => {
+  if (!value) projectSummaryBizLine.value = 'all'
+})
+
+watch(projectSummaryBizLineOptions, (options) => {
+  if (!options.some((option) => option.value === projectSummaryBizLine.value)) {
+    projectSummaryBizLine.value = 'all'
+  }
+})
+
+const renderBizLineLabel = (option: SelectOption) => {
+  const label = typeof option.label === 'string' ? option.label : String(option.value)
+  return h('span', { title: label }, label)
+}
+
+const projectSummaryRows = computed<ProjectSummary[]>(() => {
+  const rows = overview.value?.projectSummaries ?? []
+  const scoped =
+    !projectSummaryBizLine.value || projectSummaryBizLine.value === 'all'
+      ? rows
+      : rows.filter((row) => row.productType === projectSummaryBizLine.value)
+  if (projectSummaryFilter.value === 'has') return scoped.filter((row) => row.totalWorkHours > 0)
+  if (projectSummaryFilter.value === 'none') return scoped.filter((row) => row.totalWorkHours <= 0)
+  return scoped
+})
+
+const projectSummaryStats = computed(() => {
+  const rows = projectSummaryRows.value
+  const has = rows.filter((row) => row.totalWorkHours > 0).length
+  return { total: rows.length, has, none: rows.length - has }
+})
+
 const missingFilter = ref<'all' | 'none' | 'missing'>('all')
 
 const missingRows = computed<PersonRow[]>(() => {
@@ -539,6 +624,7 @@ const hasMissingPersons = computed(() =>
 )
 
 const hasMisfillPersons = computed(() => misfillRows.value.some((row) => row.status === '在职'))
+const hasProjectAnomalyPersons = computed(() => projectAnomalyRows.value.some((row) => row.status === '在职'))
 
 const missingSummary = computed(() => {
   const rows = missingRows.value
@@ -573,8 +659,9 @@ const kpis = computed<KpiItem[]>(() => {
       { label: '应填报人日', value: '-', foot: pending, tone: 'default' },
       { label: '已填报人日', value: '-', foot: pending, tone: 'ok' },
       { label: '缺填人日', value: '-', foot: pending, tone: 'bad' },
-      { label: '存在缺填的人数', value: '-', foot: pending, tone: 'warn' },
-      { label: '工时错填人日', value: '-', foot: pending, tone: 'default' },
+      // { label: '存在缺填的人数', value: '-', foot: pending, tone: 'warn' },
+      { label: '错填人日', value: '-', foot: pending, tone: 'default' },
+      { label: '项目异常数', value: '-', foot: pending, tone: 'warn' },
     ]
   }
   const persons = visiblePersons.value
@@ -588,8 +675,8 @@ const kpis = computed<KpiItem[]>(() => {
   const hourly = activePersons.filter((person) => person.salType === '时薪').length
   const monthlyExpected = days.filter((day) => day.salType !== '时薪').length
   const hourlyExpected = days.filter((day) => day.salType === '时薪').length
-  const missingPersons = persons.filter((person) => person.missing > 0).length
-  const streak5 = persons.filter((person) => person.maxStreak >= 5).length
+  // const missingPersons = persons.filter((person) => person.missing > 0).length
+  // const streak5 = persons.filter((person) => person.maxStreak >= 5).length
   const diffDays = days.filter(
     (day) => day.reported === 1 && Math.abs(day.reportHours - day.hours) > 0.001,
   )
@@ -631,17 +718,24 @@ const kpis = computed<KpiItem[]>(() => {
       foot: `缺填率 ${pct(expected ? (missing / expected) * 100 : null)} · 近7天 ${recentRate}`,
       tone: 'bad',
     },
+    // {
+    //   label: '存在缺填的人数',
+    //   value: fmt(missingPersons),
+    //   foot: `连续缺填 ≥5 天：${streak5}`,
+    //   tone: 'warn',
+    // },
     {
-      label: '存在缺填的人数',
-      value: fmt(missingPersons),
-      foot: `连续缺填 ≥5 天：${streak5}`,
-      tone: 'warn',
-    },
-    {
-      label: '工时错填人日',
+      label: '错填人日',
       value: fmt(wrongDays),
       foot: `无需填报 ${fmt(extraDays.length - nonRdExtra)} 天 · 非研发 ${fmt(nonRdExtra)} 天 · 工时不符 ${fmt(diffDays.length)} 天`,
       tone: 'violet',
+      footWrap: true,
+    },
+    {
+      label: '项目异常数',
+      value: fmt(projectAnomalySummary.value.total),
+      foot: `不存在 ${fmt(projectAnomalySummary.value.missing)} · 日期不匹配 ${fmt(projectAnomalySummary.value.dateMismatch)}`,
+      tone: 'warn',
       footWrap: true,
     },
   ]
@@ -1098,8 +1192,8 @@ const columns: DataTableColumns<PersonRow> = [
 ]
 
 const neverColumns: DataTableColumns<NeverReporter> = [
-  { title: '工号', key: 'empNo', width: 110 },
-  { title: '姓名', key: 'name', width: 110 },
+  { title: '工号', key: 'empNo', width: 110, render: (row) => copyCell(row.empNo) },
+  { title: '姓名', key: 'name', width: 110, render: (row) => copyCell(row.name) },
   { title: '类型', key: 'empType', width: 90, render: (row) => typeTag(row.empType) },
   { title: '薪资', key: 'salType', width: 90, render: (row) => salTag(row.salType) },
   { title: '状态', key: 'status', width: 100, render: (row) => statusTag(row.status) },
@@ -1307,6 +1401,141 @@ const misfillDayColumns: DataTableColumns<MisfillDay> = [
   },
 ]
 
+const projectAnomalyColumns: DataTableColumns<ProjectAnomalyPerson> = [
+  { title: '工号', key: 'empNo', width: 110, render: (row) => copyCell(row.empNo) },
+  { title: '姓名', key: 'name', width: 130, render: (row) => copyCell(row.name) },
+  { title: '类型', key: 'empType', width: 80, render: (row) => typeTag(row.empType) },
+  { title: '薪资', key: 'salType', width: 80, render: (row) => salTag(row.salType) },
+  { title: '状态', key: 'status', width: 90, render: (row) => statusTag(row.status) },
+  {
+    title: '项目不存在数',
+    key: 'missingProjects',
+    width: 150,
+    align: 'right',
+    sorter: (a, b) => a.missingProjects - b.missingProjects,
+    render: (row) => h('span', { class: row.missingProjects ? 'wh-num-bad' : 'wh-num-dim' }, row.missingProjects),
+  },
+  {
+    title: '项目日期不匹配数',
+    key: 'dateMismatchProjects',
+    width: 180,
+    align: 'right',
+    sorter: (a, b) => a.dateMismatchProjects - b.dateMismatchProjects,
+    render: (row) => h('span', { class: row.dateMismatchProjects ? 'wh-num-warn' : 'wh-num-dim' }, row.dateMismatchProjects),
+  },
+]
+
+const projectAnomalyEmpNo = ref<string | null>(null)
+const projectAnomalyOpen = ref(false)
+const projectAnomalyActive = computed(() =>
+  overview.value?.projectAnomalyPersons.find((person) => person.empNo === projectAnomalyEmpNo.value),
+)
+
+function openProjectAnomaly(row: ProjectAnomalyPerson) {
+  projectAnomalyEmpNo.value = row.empNo
+  projectAnomalyOpen.value = true
+}
+
+function projectAnomalyRowProps(row: ProjectAnomalyPerson) {
+  return {
+    style: 'cursor: pointer',
+    tabindex: 0,
+    'aria-label': `查看${row.name || row.empNo}的项目异常明细`,
+    onClick: () => openProjectAnomaly(row),
+    onKeydown: (event: KeyboardEvent) => {
+      if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+        event.preventDefault()
+        openProjectAnomaly(row)
+      }
+    },
+  }
+}
+
+const projectAnomalyTitle = computed(() => {
+  const person = projectAnomalyActive.value
+  return person ? `${person.name} · ${person.empNo} 项目异常记录` : '项目异常记录'
+})
+
+const projectAnomalyDetails = computed(() =>
+  overview.value?.projectAnomalies
+    .filter((row) => row.empNo === projectAnomalyEmpNo.value)
+    .sort((a, b) => b.reportDate.localeCompare(a.reportDate) || a.reportId.localeCompare(b.reportId) || (a.projectCode ?? '').localeCompare(b.projectCode ?? '')) ?? [],
+)
+
+const projectAnomalyDetailColumns: DataTableColumns<ProjectAnomaly> = [
+  { title: '报告日期', key: 'reportDate', width: '15%' },
+  { title: '项目编码', key: 'projectCode', width: '18%', render: (row) => row.projectCode?.trim() ? copyCell(row.projectCode) : '-' },
+  { title: '项目名称', key: 'projectName', width: '23%', render: (row) => row.projectName?.trim() ? copyCell(row.projectName) : '-' },
+  { title: '项目开始日期', key: 'startDate', width: '14%', render: (row) => row.startDate || '-' },
+  {
+    title: '项目结束日期', key: 'endDate', width: '14%',
+    render: (row) => row.kind === '项目不存在' ? '-' : row.endDate || '未结束',
+  },
+  {
+    title: '异常原因', key: 'reason', width: '16%',
+    render: (row) => tagCell(row.reason, row.kind === '项目不存在' ? 'bad' : 'warn'),
+  },
+]
+
+const projectSummaryColumns: DataTableColumns<ProjectSummary> = [
+  {
+    title: '项目编号',
+    key: 'projectCode',
+    width: 150,
+    render: (row) => (row.projectCode?.trim() ? copyCell(row.projectCode) : '-'),
+  },
+  {
+    title: '项目名称',
+    key: 'projectName',
+    width: 280,
+    ellipsis: { tooltip: true },
+    render: (row) => (row.projectName?.trim() ? copyCell(row.projectName) : '-'),
+  },
+  {
+    title: '业务线',
+    key: 'productType',
+    width: 130,
+    ellipsis: { tooltip: true },
+    render: (row) => row.productType || h('span', { class: 'wh-num-dim' }, '-'),
+  },
+  {
+    title: '开始日期',
+    key: 'startDate',
+    width: 120,
+    sorter: (a, b) => (a.startDate ?? '').localeCompare(b.startDate ?? ''),
+  },
+  {
+    title: '结束日期',
+    key: 'endDate',
+    width: 120,
+    sorter: (a, b) => (a.endDate ?? '').localeCompare(b.endDate ?? ''),
+    render: (row) =>
+      row.endDate || h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => '未结束' }),
+  },
+  {
+    title: '工时汇总',
+    key: 'totalWorkHours',
+    width: 120,
+    align: 'right',
+    defaultSortOrder: 'descend',
+    sorter: (a, b) => a.totalWorkHours - b.totalWorkHours,
+    render: (row) =>
+      h(
+        'span',
+        { class: row.totalWorkHours > 0 ? 'wh-num-ok' : 'wh-num-dim' },
+        row.totalWorkHours.toFixed(1),
+      ),
+  },
+  {
+    title: '填报次数',
+    key: 'times',
+    width: 110,
+    align: 'right',
+    sorter: (a, b) => a.times - b.times,
+    render: (row) => h('span', { class: row.times > 0 ? undefined : 'wh-num-dim' }, fmt(row.times)),
+  },
+]
+
 function exportConditionText() {
   const parts = [
     `日期 ${rangeText.value}`,
@@ -1327,8 +1556,47 @@ interface ExportSheet {
   cols: number[]
 }
 
-function exportWorkbook(sheets: ExportSheet[], fileLabel: string) {
-  const condition = exportConditionText()
+interface TableSortState {
+  columnKey?: string | number
+  order: 'ascend' | 'descend' | false
+}
+
+const missingSortState = ref<TableSortState | null>(null)
+const misfillSortState = ref<TableSortState | null>(null)
+const projectAnomalySortState = ref<TableSortState | null>(null)
+const projectSummarySortState = ref<TableSortState | null>({
+  columnKey: 'totalWorkHours',
+  order: 'descend',
+})
+
+function adoptSorter(state: DataTableSortState | DataTableSortState[] | null, target: Ref<TableSortState | null>) {
+  target.value = Array.isArray(state) ? state[0] ?? null : state
+}
+
+type SorterPayload = DataTableSortState | DataTableSortState[] | null
+const onMissingSorter = (state: SorterPayload) => adoptSorter(state, missingSortState)
+const onMisfillSorter = (state: SorterPayload) => adoptSorter(state, misfillSortState)
+const onProjectAnomalySorter = (state: SorterPayload) => adoptSorter(state, projectAnomalySortState)
+const onProjectSummarySorter = (state: SorterPayload) => adoptSorter(state, projectSummarySortState)
+
+// 与表头排序保持一致：取当前排序列的比较器，按升/降序对导出数据做稳定排序
+function sortForExport<T>(rows: T[], cols: DataTableColumns<T>, state: TableSortState | null): T[] {
+  if (!state?.order) return rows
+  const column = cols.find((col) => !('children' in col) && 'key' in col && col.key === state.columnKey)
+  if (!column || 'children' in column || !('key' in column)) return rows
+  const sorter = column.sorter
+  const compare =
+    typeof sorter === 'function'
+      ? sorter
+      : sorter && typeof sorter === 'object' && typeof sorter.compare === 'function'
+        ? sorter.compare
+        : null
+  if (!compare) return rows
+  const flag = state.order === 'ascend' ? 1 : -1
+  return rows.slice().sort((a, b) => compare(a, b) * flag)
+}
+
+function exportWorkbook(sheets: ExportSheet[], fileLabel: string, condition = exportConditionText()) {
   const wb = XLSX.utils.book_new()
   for (const sheet of sheets) {
     const ws = XLSX.utils.aoa_to_sheet([[condition], sheet.header, ...sheet.rows])
@@ -1354,7 +1622,7 @@ function missingSheet(): ExportSheet {
       '工号', '姓名', '类型', '薪资', '状态', '应填报', '已填报', '缺填',
       '缺填率(%)', '最长连续缺填', '最近缺填日', '入职/转岗日期', '离职日期',
     ],
-    rows: missingRows.value.map((row) => [
+    rows: sortForExport(missingRows.value, columns, missingSortState.value).map((row) => [
       row.empNo, row.name, row.empType, row.salType, row.status,
       row.expected, row.filled, row.missing, row.rate.toFixed(1),
       row.maxStreak, row.lastMiss ?? '', row.hire ?? '', row.leave ?? '',
@@ -1370,7 +1638,7 @@ function misfillSheet(): ExportSheet {
       '工号', '姓名', '类型', '薪资', '状态', '生效入职', '离职日期',
       '无需填报/非研发天数', '工时不符天数', '工时差额(小时)', '最近错填日',
     ],
-    rows: misfillRows.value.map((row) => [
+    rows: sortForExport(misfillRows.value, misfillColumns, misfillSortState.value).map((row) => [
       row.empNo, row.name, row.empType, row.salType, row.status,
       row.hire ?? '', row.leave ?? '', row.extraDays, row.diffDays, row.diffHours,
       row.lastDate ?? '',
@@ -1379,12 +1647,24 @@ function misfillSheet(): ExportSheet {
   }
 }
 
+function projectAnomalySheet(): ExportSheet {
+  return {
+    name: '人员项目异常明细',
+    header: [
+      '工号', '姓名', '类型', '薪资', '状态', '生效入职', '离职日期',
+      '项目不存在数', '项目日期不匹配数',
+    ],
+    rows: sortForExport(projectAnomalyRows.value, projectAnomalyColumns, projectAnomalySortState.value).map((row) => [
+      row.empNo, row.name, row.empType, row.salType, row.status,
+      row.hire ?? '', row.leave ?? '', row.missingProjects, row.dateMismatchProjects,
+    ]),
+    cols: [10, 12, 8, 8, 10, 12, 12, 16, 20],
+  }
+}
+
 function exportExcel() {
-  const sheets: ExportSheet[] = []
-  if (missingRows.value.length) sheets.push(missingSheet())
-  if (misfillRows.value.length) sheets.push(misfillSheet())
-  if (!sheets.length) return
-  exportWorkbook(sheets, '工时填报异常明细')
+  if (!visiblePersons.value.length && !misfillRows.value.length && !projectAnomalyRows.value.length) return
+  exportWorkbook([missingSheet(), misfillSheet(), projectAnomalySheet()], '工时填报异常明细')
 }
 
 function exportMissingExcel() {
@@ -1395,6 +1675,40 @@ function exportMissingExcel() {
 function exportMisfillExcel() {
   if (!misfillRows.value.length) return
   exportWorkbook([misfillSheet()], '人员错填明细')
+}
+
+function exportProjectAnomalyExcel() {
+  if (!projectAnomalyRows.value.length) return
+  exportWorkbook([projectAnomalySheet()], '人员项目异常明细')
+}
+
+function projectSummarySheet(): ExportSheet {
+  return {
+    name: '项目填报汇总',
+    header: ['项目编号', '项目名称', '业务线', '开始日期', '结束日期', '工时汇总(小时)', '填报次数'],
+    rows: sortForExport(projectSummaryRows.value, projectSummaryColumns, projectSummarySortState.value).map((row) => [
+      row.projectCode,
+      row.projectName ?? '',
+      row.productType ?? '',
+      row.startDate ?? '',
+      row.endDate ?? '',
+      row.totalWorkHours,
+      row.times,
+    ]),
+    cols: [16, 40, 14, 12, 12, 14, 12],
+  }
+}
+
+function exportProjectSummaryExcel() {
+  if (!projectSummaryRows.value.length) return
+  const filterLabel =
+    projectSummaryFilter.value === 'all' ? '全部' : projectSummaryFilter.value === 'has' ? '有工时' : '无工时'
+  const bizLineLabel =
+    !projectSummaryBizLine.value || projectSummaryBizLine.value === 'all'
+      ? '全部'
+      : projectSummaryBizLine.value
+  const condition = `查询条件：项目范围 02项目类（排除 AK/AN 生命周期）· 开始日期非空 · 工时筛选 ${filterLabel} · 业务线 ${bizLineLabel} · 导出时间 ${dayjs().format('YYYY-MM-DD HH:mm')}`
+  exportWorkbook([projectSummarySheet()], '项目填报汇总', condition)
 }
 
 const idleHint = computed(() => (busy.value ? '数据加载中…' : '数据暂不可用'))
@@ -1539,7 +1853,7 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
       </n-button>
       <n-button
         secondary
-        :disabled="!visiblePersons.length && !misfillRows.length"
+        :disabled="!visiblePersons.length && !misfillRows.length && !projectAnomalyRows.length"
         @click="exportExcel"
       >
         <template #icon>
@@ -1677,6 +1991,7 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
         :row-key="(row: PersonRow) => row.empNo"
         :row-props="(row: PersonRow) => ({ style: 'cursor: pointer', onClick: () => openDrill(row) })"
         :pagination="{ pageSize: 15 }"
+        @update:sorter="onMissingSorter"
       >
         <template #empty>
           <n-empty :description="emptyText" />
@@ -1745,6 +2060,7 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
           onClick: () => openMisfill(row),
         })"
         :pagination="{ pageSize: 15 }"
+        @update:sorter="onMisfillSorter"
       >
         <template #empty>
           <n-empty :description="overview ? '当前筛选条件下没有错填记录' : idleHint" />
@@ -1755,6 +2071,66 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
         {{ misfillSummary.extraDays - misfillSummary.nonRdDays }} 天 · 非研发
         {{ misfillSummary.nonRdDays }} 天 · 工时不符 {{ misfillSummary.diffDays }} 天 · 工时差额合计
         {{ misfillSummary.diffHours }} 小时
+      </p>
+    </section>
+
+    <section id="sec-project-anomaly" class="panel table-panel">
+      <header class="table-head">
+        <div>
+          <h2>人员项目异常明细</h2>
+          <p>统计报告中的项目不存在、项目日期不匹配异常，按报告与项目去重计数；点击行查看明细，表头可排序</p>
+        </div>
+        <div class="table-actions">
+          <n-button size="small" secondary :disabled="!projectAnomalyRows.length" @click="exportProjectAnomalyExcel">
+            <template #icon>
+              <n-icon aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              </n-icon>
+            </template>
+            导出 Excel
+          </n-button>
+          <n-button
+            v-if="notifyAllowed"
+            size="small"
+            secondary
+            :disabled="!hasProjectAnomalyPersons"
+            :loading="notifyLoading === 'project'"
+            @click="onNotify('project')"
+          >
+            <template #icon>
+              <n-icon aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+                  <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+                </svg>
+              </n-icon>
+            </template>
+            发送通知
+          </n-button>
+        </div>
+      </header>
+      <n-data-table
+        :columns="projectAnomalyColumns"
+        :data="projectAnomalyRows"
+        :bordered="false"
+        size="small"
+        :scroll-x="820"
+        :row-key="(row: ProjectAnomalyPerson) => row.empNo"
+        :row-props="projectAnomalyRowProps"
+        :pagination="{ pageSize: 15 }"
+        @update:sorter="onProjectAnomalySorter"
+      >
+        <template #empty>
+          <n-empty :description="overview ? '当前筛选条件下没有项目异常记录' : idleHint" />
+        </template>
+      </n-data-table>
+      <p v-if="overview" class="misfill-summary">
+        共 {{ fmt(projectAnomalySummary.persons) }} 人 · 项目不存在 {{ fmt(projectAnomalySummary.missing) }} 次 ·
+        项目日期不匹配 {{ fmt(projectAnomalySummary.dateMismatch) }} 次 · 合计 {{ fmt(projectAnomalySummary.total) }} 次
       </p>
     </section>
 
@@ -1774,6 +2150,62 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
         :row-key="(row: NeverReporter) => row.empNo"
       />
       <n-empty v-else :description="overview ? '当前区间没有从未填报的人员' : idleHint" />
+    </section>
+
+    <section id="sec-project-summary" class="panel table-panel">
+      <header class="table-head">
+        <div>
+          <h2>项目填报汇总</h2>
+          <p>统计 02项目类项目（排除 AK/AN 生命周期）的填报工时合计与填报次数，不随上方日期与人员筛选变化；表头可排序</p>
+        </div>
+        <div class="table-actions">
+          <n-radio-group v-model:value="projectSummaryFilter" size="small">
+            <n-radio-button value="all">全部</n-radio-button>
+            <n-radio-button value="has">有工时</n-radio-button>
+            <n-radio-button value="none">无工时</n-radio-button>
+          </n-radio-group>
+          <n-select
+            v-model:value="projectSummaryBizLine"
+            size="small"
+            filterable
+            clearable
+            :consistent-menu-width="false"
+            :render-label="renderBizLineLabel"
+            :options="projectSummaryBizLineOptions"
+            style="width: 200px"
+          />
+          <n-button size="small" secondary :disabled="!projectSummaryRows.length" @click="exportProjectSummaryExcel">
+            <template #icon>
+              <n-icon aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              </n-icon>
+            </template>
+            导出 Excel
+          </n-button>
+        </div>
+      </header>
+      <n-data-table
+        :columns="projectSummaryColumns"
+        :data="projectSummaryRows"
+        :bordered="false"
+        size="small"
+        :scroll-x="1030"
+        :row-key="(row: ProjectSummary) => row.projectCode"
+        :pagination="{ pageSize: 15 }"
+        @update:sorter="onProjectSummarySorter"
+      >
+        <template #empty>
+          <n-empty :description="overview ? '当前筛选条件下没有项目填报汇总数据' : idleHint" />
+        </template>
+      </n-data-table>
+      <p v-if="overview" class="misfill-summary">
+        共 {{ fmt(projectSummaryStats.total) }} 个项目 · 有工时 {{ fmt(projectSummaryStats.has) }} 个 ·
+        无工时 {{ fmt(projectSummaryStats.none) }} 个
+      </p>
     </section>
 
     <section class="panel notes" style="display: none;">
@@ -1902,6 +2334,51 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
       >
         <template #empty>
           <n-empty description="该人员当前区间没有错填记录" />
+        </template>
+      </n-data-table>
+    </n-modal>
+
+    <n-modal
+      v-model:show="projectAnomalyOpen"
+      preset="card"
+      class="project-anomaly-modal"
+      style="width: min(960px, 94vw)"
+      :title="projectAnomalyTitle"
+    >
+      <div v-if="projectAnomalyActive" class="drill-meta">
+        <div class="drill-tags">
+          <span
+            class="wh-tag"
+            :class="projectAnomalyActive.empType === 'IDL' ? 'idl' : projectAnomalyActive.empType === 'DL' ? 'dl' : ''"
+          >{{ projectAnomalyActive.empType || '-' }}</span>
+          <span class="wh-tag" :class="projectAnomalyActive.salType === '时薪' ? 'hourly' : 'monthly'">
+            {{ projectAnomalyActive.salType }}
+          </span>
+          <span
+            class="wh-tag"
+            :class="projectAnomalyActive.status === '已离职' ? 'left' : projectAnomalyActive.status === '在职' ? 'active' : 'unmatched'"
+          >{{ projectAnomalyActive.status }}</span>
+          <span class="meta">生效入职 <b>{{ projectAnomalyActive.hire || '-' }}</b></span>
+          <span v-if="projectAnomalyActive.leave" class="meta">离职日期 <b>{{ projectAnomalyActive.leave }}</b></span>
+        </div>
+        <div class="drill-stats project-anomaly-stats">
+          <div><span>项目不存在</span><b class="bad">{{ projectAnomalyActive.missingProjects }} 次</b></div>
+          <div><span>项目日期不匹配</span><b class="warn">{{ projectAnomalyActive.dateMismatchProjects }} 次</b></div>
+        </div>
+        <p class="drill-note">
+          同一报告的同一项目只计一次，不同报告分别计数。项目开始日期必须存在，报告日期须在项目起止日期内（含起止日）；未结束的项目不限制结束日期。
+        </p>
+      </div>
+      <n-data-table
+        class="project-anomaly-detail-table"
+        :columns="projectAnomalyDetailColumns"
+        :data="projectAnomalyDetails"
+        size="small"
+        :max-height="420"
+        :row-key="(row: ProjectAnomaly) => JSON.stringify([row.reportId, row.projectCode])"
+      >
+        <template #empty>
+          <n-empty description="该人员当前区间没有项目异常记录" />
         </template>
       </n-data-table>
     </n-modal>
@@ -2107,6 +2584,26 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
 }
 .drill-stats b.violet {
   color: #7c5cd6;
+}
+.project-anomaly-stats {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.project-anomaly-detail-table .n-data-table-table {
+  table-layout: fixed;
+}
+.project-anomaly-detail-table .n-data-table-td,
+.project-anomaly-detail-table .n-data-table-th {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.project-anomaly-detail-table .wh-tag {
+  white-space: normal;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+#sec-project-anomaly .n-data-table-tr:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 .misfill-summary {
   margin: 10px 0 0;
