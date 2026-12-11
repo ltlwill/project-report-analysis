@@ -1943,7 +1943,7 @@ const envLabel = import.meta.env.VITE_ENV_LABEL
           <n-radio-group v-model:value="missingFilter" size="small">
             <n-radio-button value="all">全部</n-radio-button>
             <n-radio-button value="none">无缺填</n-radio-button>
-            <n-radio-button value="missing">仅缺填</n-radio-button>
+            <n-radio-button value="missing">有缺填</n-radio-button>
           </n-radio-group>
           <n-button
             size="small"
